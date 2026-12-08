@@ -1,0 +1,61 @@
+# Self-chaining relay: one run stays alive ~5.5h, relaying every ~5 min,
+# then dispatches its successor; the schedule is only the backstop.
+name: relay
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: relay-chain
+  cancel-in-progress: false
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Fetch feed and push to relay cache
+        env:
+          FEED_URL: ${{ secrets.FEED_URL }}
+          FEED_KEY: ${{ secrets.FEED_KEY }}
+          FEED_ORIGIN: ${{ secrets.FEED_ORIGIN }}
+          PUSH_URL: ${{ secrets.PUSH_URL }}
+          RELAY_SECRET: ${{ secrets.RELAY_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          START=$(date +%s)
+          END=$((START + 19800))
+          CHAIN_AFTER=$((START + 19200))
+          CHAINED=0
+          dispatch_next() {
+            if [ "$CHAINED" = 1 ]; then return 0; fi
+            echo "Dispatching successor run..."
+            CODE=$(curl -sS -o /tmp/dispatch.json -w "%{http_code}" -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/848848448/feed-relay-runner/actions/workflows/relay.yml/dispatches" -d '{"ref":"main"}' || echo 000)
+            echo "Dispatch HTTP $CODE: $(cat /tmp/dispatch.json)"
+            if [ "$CODE" = 204 ]; then CHAINED=1; fi
+          }
+          trap 'dispatch_next' TERM INT
+          while :; do
+            echo "=== Relay cycle at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+            if (
+              set -e
+              curl -sS -X POST "$FEED_URL" -H "content-type: application/json" -H "apikey: $FEED_KEY" -H "authorization: Bearer $FEED_KEY" -H "origin: $FEED_ORIGIN" -H "referer: $FEED_ORIGIN/" -A "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36" -d '{"days":1,"since":null,"preserveSideData":true,"capCaptions":true,"contactOnDemand":true,"linkThumbs":false}' -o feed_full.json
+              jq -c '{fetched_at: (now | todate), influencers, statuses, topShelfStamp, collectionStamp}' feed_full.json > feed.json
+              jq -e '.statuses | length > 0' feed.json
+              curl -sS -X POST "$PUSH_URL" -H "x-relay-secret: $RELAY_SECRET" -H "content-type: application/json" --data-binary @feed.json
+            ); then
+              echo "Cycle OK"
+            else
+              echo "Cycle failed; will retry next cycle"
+            fi
+            if [ "$(date +%s)" -ge "$CHAIN_AFTER" ]; then dispatch_next; fi
+            if [ "$(date +%s)" -ge "$END" ]; then break; fi
+            sleep 300
+          done
+          dispatch_next
+          echo "Relay chain run finished"
